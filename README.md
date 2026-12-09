@@ -2,7 +2,7 @@
 
 Self-hosted, 2026-compliant Spotify library analyzer, live skip tracker, algorithm analyzer, and smart auto-curator (**Auto-Remove + Auto-Like**) built with **zero-dependency Python** + **Next.js & Neon Postgres on Vercel**.
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fwallstacksystems%2Fspotify-library-curator&root-directory=web&env=SPOTIFY_CLIENT_ID,SESSION_SECRET,INGEST_TOKEN,CRON_SECRET&envDescription=Spotify%20Developer%20Client%20ID%20and%20random%2032-byte%20hex%20secrets&project-name=spotify-library-curator&repository-name=spotify-library-curator&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%7D%5D)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fscottwallace10%2Fspotify-library-curator&root-directory=web&env=SPOTIFY_CLIENT_ID,SESSION_SECRET,INGEST_TOKEN,CRON_SECRET&envDescription=Spotify%20Developer%20Client%20ID%20and%20random%2032-byte%20hex%20secrets&project-name=spotify-library-curator&repository-name=spotify-library-curator&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%7D%5D)
 
 > **Why self-hosted?** Spotify restricts Development Mode apps to 5 users per app (and requires Spotify Premium for the app owner). Running your own instance with your own Spotify Client ID gives you full personal automation with zero third-party data sharing and free hosting on Vercel + Neon.
 
@@ -41,7 +41,7 @@ Click the **Deploy with Vercel** button above (or deploy `web/` with `vercel`):
 
 ### 3. Run the Local CLI & Live Skip Watcher (macOS / Linux)
 ```bash
-git clone https://github.com/wallstacksystems/spotify-library-curator.git
+git clone https://github.com/scottwallace10/spotify-library-curator.git
 cd spotify-library-curator
 
 # Authenticate once (OAuth 2.0 PKCE)
