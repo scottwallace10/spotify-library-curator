@@ -8,6 +8,19 @@ Self-hosted, 2026-compliant Spotify library analyzer, live skip tracker, algorit
 
 ---
 
+## Screenshots
+
+### Library & Live Skip Stats
+![Library and Skip Stats](docs/screenshot-library.png)
+
+### Algorithm Analyzer (Taste Purity, Playback Source Grading, & Artist Drift)
+![Algorithm Analyzer](docs/screenshot-algorithm.png)
+
+### Automated Auto-Like & Auto-Remove Rules + Review Queues
+![Auto-Like and Auto-Remove Rules](docs/screenshot-rules.png)
+
+---
+
 ## Features
 
 - **2026 Spotify Web API compliant:** Uses OAuth 2.0 PKCE (no Client Secret needed), unified `/v1/me/library` endpoints, and `/v1/playlists/{id}/items`.
