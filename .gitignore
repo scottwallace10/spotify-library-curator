@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+data/
+.vercel/
+__pycache__/
+*.pyc
+.DS_Store
+web/node_modules/
+web/.next/
+web/.vercel/
+web/.env
+web/.env.local
+web/.env*.local
