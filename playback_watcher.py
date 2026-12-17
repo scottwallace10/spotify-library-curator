@@ -54,23 +54,16 @@ class PlaybackTracker:
         now_ts: float,
     ) -> dict[str, Any]:
         dur = max(session.duration_ms, 0)
-        final_progress = session.last_progress_ms + max(0, extra_ms)
-        if dur > 0:
-            final_progress = min(dur, final_progress)
-
-        # If we caught the track near the beginning (<= 15s), final_progress is the
-        # tightest estimate of how much of the track played; otherwise use accumulated_ms.
-        if session.initial_progress_ms <= 15_000:
-            ms_played = max(session.accumulated_ms + max(0, extra_ms), final_progress)
-        else:
-            ms_played = session.accumulated_ms + max(0, extra_ms)
+        # The starting offset (when small) is already credited in accumulated_ms.
+        # A seek changes position, never the amount of time listened.
+        ms_played = session.accumulated_ms + max(0, extra_ms)
         if dur > 0:
             ms_played = min(dur, ms_played)
         ms_played = max(ms_played, 1000)
 
         completion = round(min(ms_played / dur, 1.0), 3) if dur > 0 else 0.0
         reached_end = dur > 0 and (
-            final_progress >= dur - 5_000 or completion >= self.complete_threshold
+            ms_played >= dur - 5_000 or ms_played / dur >= self.complete_threshold
         )
 
         if reached_end:
@@ -179,14 +172,10 @@ class PlaybackTracker:
                 self.current = self._start_session(payload, now)
                 return events
 
+            delta = max(0, progress_ms - cur.last_progress_ms)
+            if cur.was_playing or is_playing:
+                cur.accumulated_ms += min(delta, elapsed_ms)
             if is_playing:
-                if cur.was_playing:
-                    delta = progress_ms - cur.last_progress_ms
-                    if 0 < delta <= elapsed_ms + 3_000:
-                        cur.accumulated_ms += delta
-                    elif delta > elapsed_ms + 3_000:
-                        # User scrubbed forward; only credit actual wall-clock time
-                        cur.accumulated_ms += elapsed_ms
                 cur.paused_since_ts = None
             else:
                 if cur.paused_since_ts is None:
@@ -285,7 +274,7 @@ def flush_webhook_queue(
         if queue_path.exists():
             queue_path.unlink()
         return len(pending), 0
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError):
+    except (OSError, ValueError):
         queue_path.parent.mkdir(parents=True, exist_ok=True)
         queue_path.write_text(
             "\n".join(json.dumps(e, ensure_ascii=False) for e in pending) + "\n",

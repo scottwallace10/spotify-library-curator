@@ -68,13 +68,17 @@ export async function POST(request: Request) {
               ${ev.ms_played}, ${ev.completion}, ${ev.skipped}, ${ev.reason_end}, ${ev.source},
               ${ev.context_type}, ${ev.context_uri}, ${ev.played_at}
             )
-            ON CONFLICT (dedupe_key) DO NOTHING
-            RETURNING id
+            ON CONFLICT (dedupe_key) DO UPDATE
+              SET source = EXCLUDED.source, context_type = EXCLUDED.context_type,
+                  completion = EXCLUDED.completion
+              WHERE EXCLUDED.source = 'spotify_export' AND play_events.duration_ms = 0
+                AND play_events.source <> 'spotify_export'
+            RETURNING (xmax = 0) AS inserted
           `
         )
       );
       for (const r of results) {
-        if (r.length > 0) inserted += 1;
+        if (r[0]?.inserted) inserted += 1;
       }
     }
 

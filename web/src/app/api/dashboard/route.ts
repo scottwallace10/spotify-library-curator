@@ -5,12 +5,9 @@ import {
   getSettings,
   type AlgoSnapshotRow,
   type AutoLikeLogRow,
-  type BlockedTrackRow,
-  type LikedTrackRow,
-  type PlayEventRow,
   type RemovalLogRow,
 } from "@/lib/db";
-import { enrichTracksWithStats, findAutoLikeCandidates } from "@/lib/rules";
+import { evaluateLibrary } from "@/lib/library";
 import { getSession } from "@/lib/session";
 
 export async function GET() {
@@ -23,37 +20,21 @@ export async function GET() {
     const sql = await ensureSchema();
     const settings = await getSettings();
 
-    const [trackRows, eventRows, removalRows, snapRows, snapCountRows, blockedRows, autoLikeRows] =
+    const [{ tracks, events, enriched, candidates: autoLikeCandidates }, removalRows, snapRows, snapCountRows, autoLikeRows, blockedTracks] =
       await Promise.all([
-        sql`SELECT * FROM liked_tracks WHERE active = TRUE ORDER BY added_at DESC NULLS LAST`,
-        sql`SELECT * FROM play_events ORDER BY played_at DESC LIMIT 20000`,
-        sql`SELECT * FROM removal_log ORDER BY removed_at DESC LIMIT 200`,
+        evaluateLibrary(settings),
+        sql`SELECT * FROM removal_log ORDER BY removed_at DESC, id DESC`,
         sql`SELECT * FROM algo_snapshots ORDER BY captured_at DESC LIMIT 1`,
         sql`SELECT COUNT(*)::int AS cnt FROM algo_snapshots`,
+        sql`SELECT * FROM auto_like_log WHERE reverted_at IS NULL ORDER BY liked_at DESC LIMIT 100`,
         sql`SELECT * FROM blocked_tracks ORDER BY blocked_at DESC LIMIT 500`,
-        sql`SELECT * FROM auto_like_log ORDER BY liked_at DESC LIMIT 100`,
       ]);
 
-    const tracks = trackRows as LikedTrackRow[];
-    const events = eventRows as PlayEventRow[];
     const removals = removalRows as RemovalLogRow[];
-    const blocked = blockedRows as BlockedTrackRow[];
     const autoLikeLog = autoLikeRows as AutoLikeLogRow[];
     const latestSnap = (snapRows[0] as AlgoSnapshotRow | undefined) || null;
     const snapCount = Number((snapCountRows[0] as { cnt?: number } | undefined)?.cnt || 0);
 
-    const enriched = enrichTracksWithStats(tracks, events, settings);
-    const blockedSet = new Set(blocked.map((b) => b.uri));
-    const unrestoredRemovedSet = new Set(
-      removals.filter((r) => !r.restored_at).map((r) => r.uri)
-    );
-    const autoLikeCandidates = findAutoLikeCandidates(
-      tracks,
-      events,
-      settings,
-      blockedSet,
-      unrestoredRemovedSet
-    );
     const qualifiedAutoLikes = autoLikeCandidates.filter((c) => c.qualified);
     const algorithm = analyzeAlgorithm(latestSnap, snapCount, tracks, events);
     const totalEvents = events.length;
@@ -83,6 +64,7 @@ export async function GET() {
         auto_like_min_completion: settings.auto_like_min_completion,
         excluded_context_uris: settings.excluded_context_uris || [],
         last_synced_at: settings.last_synced_at,
+        last_edit_at: settings.last_edit_at,
         last_cron_at: settings.last_cron_at,
       },
       kpis: {
@@ -97,9 +79,9 @@ export async function GET() {
       tracks: enriched,
       recentEvents: events.slice(0, 60),
       removals,
-      autoLikeCandidates: autoLikeCandidates.slice(0, 50),
+      autoLikeCandidates,
       autoLikeLog,
-      blockedTracks: blocked,
+      blockedTracks,
       algorithm,
     });
   } catch (err) {

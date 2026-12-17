@@ -48,6 +48,7 @@ interface PublicSettings {
   excluded_context_uris: string[];
   last_synced_at: string | null;
   last_cron_at: string | null;
+  last_edit_at: string | null;
 }
 
 interface AutoLikeLogItem {
@@ -86,6 +87,7 @@ interface TrackItem {
   total_minutes: number;
   last_played: string | null;
   flagged: boolean;
+  stale_review: boolean;
   flag_reason: string | null;
 }
 
@@ -97,7 +99,7 @@ interface PlayEvent {
   album: string;
   duration_ms: number;
   ms_played: number;
-  completion: number;
+  completion: number | null;
   skipped: boolean;
   reason_end: string;
   source: string;
@@ -148,7 +150,8 @@ function fmtDate(iso: string | null): string {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "2-digit" });
 }
 
-function fmtDateTime(iso: string): string {
+function fmtDateTime(iso: string | null): string {
+  if (!iso) return "Never";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString(undefined, {
@@ -186,6 +189,7 @@ export function DashboardClient({
   const [filterMode, setFilterMode] = useState<"all" | "flagged" | "high_skip" | "never_played" | "pinned">("all");
   const [sortBy, setSortBy] = useState<"skip_rate" | "starts" | "completion" | "added_at" | "artist">("skip_rate");
   const [draftSettings, setDraftSettings] = useState<PublicSettings | null>(null);
+  const [removalLimit, setRemovalLimit] = useState(100);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback((kind: "ok" | "err", text: string) => {
@@ -226,7 +230,9 @@ export function DashboardClient({
       const res = await fetch("/api/sync", { method: "POST" });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Sync failed");
-      showToast("ok", `Synced ${json.synced} Liked Songs from Spotify.`);
+      showToast(json.snapshotCaptured ? "ok" : "err", json.snapshotCaptured
+        ? `Synced ${json.synced} Liked Songs from Spotify.`
+        : `Synced ${json.synced} songs. Top items unavailable. Previous snapshot kept.`);
       await loadDashboard();
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Sync failed");
@@ -289,7 +295,7 @@ export function DashboardClient({
       const labels: Record<string, string> = {
         pin: "Pinned (protected from auto-removal).",
         unpin: "Unpinned track.",
-        unlike: "Removed from Liked Songs (archived safely).",
+        unlike: json.archivePlaylistId ? "Removed and saved in your archive." : "Removed without archiving.",
         restore: "Restored to your Spotify Liked Songs!",
         like: "Added to your Spotify Liked Songs!",
         block: "Blocked from Auto-Like.",
@@ -346,7 +352,7 @@ export function DashboardClient({
       const res = await fetch("/api/cron/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ applyRemove: true }),
+        body: JSON.stringify({ applyRemove: true, uris: data.tracks.filter(t => t.flagged).map(t => t.uri) }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Rule run failed");
@@ -374,7 +380,7 @@ export function DashboardClient({
       const res = await fetch("/api/cron/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ applyLike: true }),
+        body: JSON.stringify({ applyLike: true, uris: data.autoLikeCandidates.filter(t => t.qualified).map(t => t.uri) }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Auto-like run failed");
@@ -947,8 +953,9 @@ export function DashboardClient({
                     <div className="space-y-3">
                       {data.algorithm.source_grades.map((g) => {
                         const skipPct = Math.round(g.skip_rate * 100);
-                        const compPct = Math.round(g.avg_completion * 100);
+                        const compPct = g.avg_completion === null ? "Unknown" : `${Math.round(g.avg_completion * 100)}%`;
                         const gradeColor =
+                          g.grade === null ? "bg-zinc-800 text-zinc-400" :
                           g.grade === "A" || g.grade === "B"
                             ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                             : g.grade === "C"
@@ -962,13 +969,13 @@ export function DashboardClient({
                             <div className="min-w-0">
                               <div className="font-medium text-zinc-100">{g.label}</div>
                               <div className="mt-0.5 text-[11px] text-zinc-400 tabular-nums">
-                                {g.starts} plays · {skipPct}% skip · {compPct}% avg completion ({fmtDuration(g.avg_listen_s)})
+                                {g.starts} plays · {skipPct}% skip · {compPct} avg completion ({fmtDuration(g.avg_listen_s)})
                               </div>
                             </div>
                             <span
                               className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-sm font-bold ${gradeColor}`}
                             >
-                              {g.grade}
+                              {g.grade ?? "—"}
                             </span>
                           </div>
                         );
@@ -1329,7 +1336,7 @@ export function DashboardClient({
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-semibold">Auto-Removal Rules</h2>
                   <span className="text-[11px] text-zinc-500">
-                    Cron: {fmtDate(data.settings.last_cron_at)}
+                    Last cron {fmtDateTime(data.settings.last_cron_at)} · Last edit {fmtDateTime(data.settings.last_edit_at)}
                   </span>
                 </div>
 
@@ -1471,7 +1478,7 @@ export function DashboardClient({
                         className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
                       >
                         <option value="skip_only">Skip / Completion only</option>
-                        <option value="skip_or_stale">Skip OR Unplayed/Stale</option>
+                        <option value="skip_or_stale">Skip or stale with history</option>
                       </select>
                     </label>
                     <label className="block">
@@ -1524,10 +1531,28 @@ export function DashboardClient({
                   </button>
                 </div>
 
+                {data.tracks.some(t => t.stale_review) && (
+                  <details className="mb-4 rounded-lg border border-zinc-800 p-3 text-xs">
+                    <summary className="cursor-pointer text-amber-300">
+                      Manual review only ({data.tracks.filter(t => t.stale_review).length}) · Insufficient history
+                    </summary>
+                    <p className="my-2 text-zinc-400">These tracks are excluded from automatic pruning.</p>
+                    <div className="max-h-56 overflow-y-auto">
+                      {data.tracks.filter(t => t.stale_review).map(t => (
+                        <div key={t.uri} className="flex justify-between gap-2 py-1">
+                          <span>{t.primary_artist} — {t.name}</span>
+                          <button disabled={!!busy} className="text-rose-300" onClick={() =>
+                            void handleTrackAction("unlike", { uri: t.uri, reason: "manual_review" })
+                          }>Remove</button>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
                 {flaggedTracks.length === 0 ? (
                   <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 py-14 text-center">
                     <CheckCircle2 className="mb-2 h-6 w-6 text-emerald-400" />
-                    <p className="text-sm font-medium text-zinc-200">Queue is clear</p>
+                    <p className="text-sm font-medium text-zinc-200">Automatic queue is clear</p>
                     <p className="mt-1 max-w-xs text-xs text-zinc-500">
                       No active, unpinned Liked Songs currently trip your rules.
                     </p>
@@ -1602,7 +1627,7 @@ export function DashboardClient({
                                   : "bg-emerald-500/15 text-emerald-300"
                               }`}
                             >
-                              {ev.skipped ? "Skip" : "Done"}
+                              {ev.skipped ? "Skip" : "Played"}
                             </span>
                             <span className="truncate font-medium text-zinc-100">
                               {ev.artist} — {ev.track}
@@ -1622,7 +1647,7 @@ export function DashboardClient({
                             />
                           </div>
                           <span className="w-20 text-right">
-                            {fmtDuration(ev.ms_played / 1000)} ({pct}%)
+                            {fmtDuration(ev.ms_played / 1000)} ({ev.completion === null ? "unknown" : `${pct}%`})
                           </span>
                         </div>
                       </div>
@@ -1686,7 +1711,7 @@ export function DashboardClient({
                   </div>
                 ) : (
                   <div className="divide-y divide-zinc-800/70">
-                    {data.removals.map((r) => (
+                    {data.removals.slice(0, removalLimit).map((r) => (
                       <div
                         key={r.id}
                         className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
@@ -1718,6 +1743,10 @@ export function DashboardClient({
                         )}
                       </div>
                     ))}
+                    {data.removals.length > removalLimit && (
+                      <button className="w-full p-3 text-xs text-emerald-300"
+                        onClick={() => setRemovalLimit(n => n + 100)}>Show older removals</button>
+                    )}
                   </div>
                 )}
               </div>

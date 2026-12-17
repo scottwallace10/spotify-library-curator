@@ -361,6 +361,8 @@ class SpotifyClient:
         if json_body is not None:
             body_bytes = json.dumps(json_body).encode("utf-8")
 
+        # A write with an ambiguous result must be reconciled before retrying.
+        retry_safe = method.upper() == "GET"
         refreshed_once = False
         for attempt in range(max_retries):
             token = self._ensure_token()
@@ -391,7 +393,7 @@ class SpotifyClient:
                     wait_s = min(max(retry_after, 1.0) + 0.5, 60.0)
                     time.sleep(wait_s)
                     continue
-                if exc.code in (500, 502, 503, 504) and attempt < max_retries - 1:
+                if retry_safe and exc.code in (500, 502, 503, 504) and attempt < max_retries - 1:
                     time.sleep(min(2**attempt, 16))
                     continue
                 raise SpotifyAPIError(
@@ -401,7 +403,7 @@ class SpotifyClient:
                     raw_err.decode("utf-8", "replace"),
                 ) from exc
             except urllib.error.URLError as exc:
-                if attempt < max_retries - 1:
+                if retry_safe and attempt < max_retries - 1:
                     time.sleep(min(2**attempt, 16))
                     continue
                 raise RuntimeError(f"Network error calling {url}: {exc}") from exc
@@ -422,13 +424,15 @@ class SpotifyClient:
         while next_url:
             page = self.request("GET", next_url, params=first_params)
             first_params = None
-            if not isinstance(page, dict):
-                break
-            batch = page.get("items") or []
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list) or "next" not in page:
+                raise RuntimeError("Incomplete Spotify page")
+            batch = page["items"]
             items.extend(batch)
             if on_page:
                 on_page(len(items), page.get("total"))
             next_url = page.get("next")
+            if (not next_url and page.get("total") is not None and len(items) != page["total"]) or (next_url and not batch):
+                raise RuntimeError("Spotify collection changed during pagination. Retry after checking it.")
         return items
 
     # ------------------------------------------------------------------
@@ -529,7 +533,9 @@ class SpotifyClient:
             flags = self.request(
                 "GET", "/me/library/contains", params={"uris": ",".join(batch)}
             )
-            for uri, is_saved in zip(batch, flags or []):
+            if not isinstance(flags, list) or len(flags) != len(batch) or not all(isinstance(v, bool) for v in flags):
+                raise RuntimeError("Incomplete Spotify membership check. No changes attempted for this batch.")
+            for uri, is_saved in zip(batch, flags):
                 result[uri] = bool(is_saved)
         return result
 
@@ -543,13 +549,14 @@ class SpotifyClient:
             json_body={"name": name, "description": description, "public": public},
         )
 
-    def add_playlist_items(self, playlist_id: str, uris: list[str]) -> int:
+    def add_playlist_items(self, playlist_id: str, uris: list[str], *, position: int | None = None) -> int:
         """Add track/episode URIs to a playlist via POST /playlists/{id}/items (max 100/req)."""
         total = 0
         for batch in chunked(uris, 100):
-            self.request(
-                "POST", f"/playlists/{playlist_id}/items", json_body={"uris": batch}
-            )
+            body: dict[str, Any] = {"uris": batch}
+            if position is not None:
+                body["position"] = position + total
+            self.request("POST", f"/playlists/{playlist_id}/items", json_body=body)
             total += len(batch)
         return total
 

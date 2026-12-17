@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { cookies } from "next/headers";
+import { getSettings } from "./db";
 
 const SESSION_COOKIE = "slc_session";
 const OAUTH_COOKIE = "slc_oauth";
@@ -12,29 +13,33 @@ function getSecret(): string {
   return secret;
 }
 
-function signPayload(payloadB64: string): string {
+type Purpose = "session" | "oauth";
+
+function signPayload(purpose: Purpose, payloadB64: string): string {
   return crypto
     .createHmac("sha256", getSecret())
-    .update(payloadB64)
+    .update(`slc-v2:${purpose}:${payloadB64}`)
     .digest("base64url");
 }
 
-function encodeSigned(obj: Record<string, unknown>): string {
+function encodeSigned(purpose: Purpose, obj: object): string {
   const payload = Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
-  const sig = signPayload(payload);
+  const sig = signPayload(purpose, payload);
   return `${payload}.${sig}`;
 }
 
-function decodeSigned<T>(token: string | undefined): T | null {
-  if (!token || !token.includes(".")) return null;
+function decodeSigned(purpose: Purpose, token: string | undefined): Record<string, unknown> | null {
+  if (!token || token.split(".").length !== 2) return null;
   const [payload, sig] = token.split(".", 2);
   if (!payload || !sig) return null;
-  const expected = signPayload(payload);
+  const expected = signPayload(purpose, payload);
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
-    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as T;
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!Number.isSafeInteger(data?.exp) || data.exp <= Math.floor(Date.now() / 1000)) return null;
+    return data;
   } catch {
     return null;
   }
@@ -48,7 +53,7 @@ export interface SessionData {
 
 export async function setSessionCookie(userId: string, displayName: string): Promise<void> {
   const exp = Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30; // 30 days
-  const value = encodeSigned({ userId, displayName, exp });
+  const value = encodeSigned("session", { userId, displayName, exp });
   const store = await cookies();
   store.set(SESSION_COOKIE, value, {
     httpOnly: true,
@@ -69,9 +74,14 @@ export async function getSession(): Promise<SessionData | null> {
     return null;
   }
   const store = await cookies();
-  const data = decodeSigned<SessionData>(store.get(SESSION_COOKIE)?.value);
-  if (!data || data.exp < Math.floor(Date.now() / 1000)) return null;
-  return data;
+  const data = decodeSigned("session", store.get(SESSION_COOKIE)?.value);
+  if (!data || typeof data.userId !== "string" || !data.userId.trim() ||
+      typeof data.displayName !== "string") return null;
+  const allowed = process.env.ALLOWED_SPOTIFY_USER_ID?.trim();
+  if (allowed && data.userId !== allowed) return null;
+  const owner = (await getSettings()).spotify_user_id;
+  if (owner !== data.userId) return null;
+  return { userId: owner, displayName: data.displayName, exp: Number(data.exp) };
 }
 
 export interface OAuthStateCookie {
@@ -83,7 +93,7 @@ export interface OAuthStateCookie {
 
 export async function setOAuthCookie(data: OAuthStateCookie): Promise<void> {
   const store = await cookies();
-  store.set(OAUTH_COOKIE, encodeSigned(data as unknown as Record<string, unknown>), {
+  store.set(OAUTH_COOKIE, encodeSigned("oauth", data), {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
@@ -96,9 +106,11 @@ export async function consumeOAuthCookie(): Promise<OAuthStateCookie | null> {
   const store = await cookies();
   const raw = store.get(OAUTH_COOKIE)?.value;
   store.delete(OAUTH_COOKIE);
-  const data = decodeSigned<OAuthStateCookie>(raw);
-  if (!data || data.exp < Math.floor(Date.now() / 1000)) return null;
-  return data;
+  const data = decodeSigned("oauth", raw);
+  if (!data || typeof data.state !== "string" || !data.state ||
+      typeof data.verifier !== "string" || !data.verifier ||
+      typeof data.redirectUri !== "string" || !data.redirectUri) return null;
+  return { state: data.state, verifier: data.verifier, redirectUri: data.redirectUri, exp: Number(data.exp) };
 }
 
 function timingSafeBearerMatch(authHeader: string | null, expectedSecret: string | undefined): boolean {

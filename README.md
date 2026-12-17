@@ -24,15 +24,15 @@ Self-hosted, 2026-compliant Spotify library analyzer, live skip tracker, algorit
 ## Features
 
 - **2026 Spotify Web API compliant:** Uses OAuth 2.0 PKCE (no Client Secret needed), unified `/v1/me/library` endpoints, and `/v1/playlists/{id}/items`.
-- **Live Skip & Listen-Time Tracking (`watch`):** Polls `GET /me/player/currently-playing` every 10s while playing (30s when idle), calculates exact track-switch timestamps (~1s accuracy), detects skips vs. completions, logs playback context (`Liked Songs`, `Playlist`, `Autoplay`, etc.), and streams events to your Vercel dashboard with an offline retry queue.
+- **Live Skip & Listen-Time Tracking (`watch`):** Polls `GET /me/player/currently-playing` every 10s while playing (30s when idle), estimates listening time from progress and elapsed time, detects skips vs. completions, logs playback context (`Liked Songs`, `Playlist`, `Autoplay`, etc.), and streams events to your Vercel dashboard with an offline retry queue.
 - **Auto-Remove & Auto-Like Rules (Daily Vercel Cron):**
   - **Auto-Remove:** Flags/unlikes tracks exceeding your skip-rate or low-completion threshold (with new-like grace period, **Pin Forever** protection, automatic copy to a private **"Pruned Archive"** Spotify playlist, and 1-click **Restore**).
-  - **Auto-Like:** Automatically likes tracks you finish consistently without skipping — never re-likes previously removed or blocked songs.
+  - **Auto-Like:** Automatically likes tracks you finish consistently without skipping — excludes blocked songs and removals observed by this instance.
 - **Algorithm Analyzer:**
   - **Taste Purity Score (0–100)** & **Outlier / Pollution Alerts** flagging tracks skewing your 4-week Top 50.
   - **Playback Source Grading (`A`–`F`)** comparing skip rate & avg completion on Autoplay/Radio vs. Liked Songs & Playlists.
   - **Artist Drift** (Rising vs. Fading vs. Core Anchors across 4-week, 6-month, and 1-year Top 50s).
-- **Zero-Dependency Python CLI (`spotify_tool.py`):** Syncs your library to `data/library.json` + `data/liked_songs.csv`, detects remaster/single duplicates, imports Spotify Extended Streaming History or Account Data `.zip` exports, and executes dry-run-first batch edits with full `undo`.
+- **Zero-Dependency Python CLI (`spotify_tool.py`):** Syncs your library to `data/library.json` + `data/liked_songs.csv`, detects remaster/single duplicates, imports Spotify Extended Streaming History or Account Data `.zip` exports, and executes dry-run-first batch edits with recovery logs and `undo` for supported edits.
 
 ---
 
@@ -96,11 +96,23 @@ python3 spotify_tool.py history ~/Downloads/my_spotify_data.zip \
 python3 spotify_tool.py push-history
 ```
 
+## Safe operation and recovery
+
+- Configure `ALLOWED_SPOTIFY_USER_ID` before exposing a new dashboard. The first successful connection binds the database to one Spotify account. After upgrading, sign in again with that account. Existing browser sessions expire on upgrade.
+- Daily automation defaults to off. Before applying rules the app syncs Liked Songs and checks current membership. An incomplete sync stops the run. An externally removed song stays excluded from Auto-Like once the app has observed the change. Changes made entirely between two syncs may be invisible.
+- Automatic edits require the specific recording URI. The CLI history report still groups editions for analysis. Stale removal requires a previous start for that URI, a save older than the interval and at least one URI-bearing event on each preceding UTC day in the interval. This is a conservative coverage estimate. Songs without sufficient evidence appear in manual review. Pins and the configured grace period still apply. Restoring or saving a song again restarts grace.
+- Manual bulk actions verify the reviewed set after sync. Refresh and review if the queue changes. A failed batch may have partly succeeded. Run Sync Liked Songs to reconcile the outstanding write and review the log before retrying. The app checks existing archive contents to avoid duplicate copies.
+- The watcher and history analyzer default to 85% completion. Explicit skips take priority. History with unknown duration does not count as zero completion. Reimporting the same export can correct older source labels. Stopping the watcher queues the final play for the next run.
+- CLI edits record confirmed batches in `data/mutations.jsonl`. Run `python3 spotify_tool.py undo` to preview. With `--apply`, an interrupted request is checked against Spotify before reversal. Playlist undo preserves the original URI order and counts, and stops if the playlist has changed independently. Undo of playlist creation reverses logged track additions only. Legacy records without prior state require manual review. Run `sync` after recovery to refresh local metadata.
+
+Run `python3 -B -m unittest discover` from the repository root. In `web/`, run `npm ci`, `npm test`, `npm run typecheck` and `npm run build`. Automated tests use local fixtures.
+
 ## Architecture
 
 - `spotify_client.py` — Zero-dependency Python Spotify Web API client (PKCE, auto refresh, 429 backoff).
 - `library_store.py` — Local snapshot, duplicate detection, history matching, and CSV export.
-- `playback_watcher.py` — Live playback state machine with exact switch-time estimation, context capture, and offline webhook retry queue.
+- `playback_watcher.py` — Live playback state machine with switch-time estimation, context capture, and offline webhook retry queue.
+- `mutation_journal.py` — Local batch checkpoints, reconciliation and ordered playlist recovery.
 - `spotify_tool.py` — CLI entrypoint (`auth`, `sync`, `analyze`, `search`, `listening`, `history`, `watch`, `push-history`, `like`, `unlike`, `undo`, `playlist`).
 - `web/` — Next.js 15 App Router + Tailwind CSS + Neon Postgres dashboard & daily Vercel Cron (`web/vercel.json`).
 

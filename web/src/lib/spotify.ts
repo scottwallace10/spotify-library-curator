@@ -89,6 +89,10 @@ async function refreshAccessToken(refreshToken: string): Promise<{
 
 export async function getValidAccessToken(): Promise<string> {
   const settings = await getSettings();
+  const allowed = process.env.ALLOWED_SPOTIFY_USER_ID?.trim();
+  if (allowed && settings.spotify_user_id !== allowed) {
+    throw new Error("Connected Spotify account does not match the configured owner.");
+  }
   if (!settings.access_token || !settings.refresh_token) {
     throw new Error("Spotify account is not connected yet. Sign in with Spotify first.");
   }
@@ -183,16 +187,55 @@ export interface SpotifySavedTrackItem {
   };
 }
 
-export async function fetchAllLikedSongs(): Promise<SpotifySavedTrackItem[]> {
-  const all: SpotifySavedTrackItem[] = [];
-  let nextUrl: string | null = "/me/tracks?limit=50";
-  while (nextUrl) {
-    const page: { items: SpotifySavedTrackItem[]; next: string | null } =
-      await spotifyFetch(nextUrl);
-    if (page?.items) all.push(...page.items);
-    nextUrl = page?.next || null;
+async function readAll<T>(path: string): Promise<T[]> {
+  const all: T[] = [];
+  const seen = new Set<string>();
+  let next: string | null = path;
+  let total: number | undefined;
+  while (next) {
+    if (seen.has(next)) throw new Error("Repeated Spotify page");
+    seen.add(next);
+    const page: { items: T[]; total: number; next: string | null } = await spotifyFetch(next);
+    if (!Array.isArray(page?.items) || !Number.isInteger(page.total) ||
+        (total !== undefined && page.total !== total) ||
+        (page.next !== null && (!page.items.length || typeof page.next !== "string" ||
+          !page.next.startsWith(API_BASE + "/")))) {
+      throw new Error("Incomplete or changing Spotify collection. Retry sync.");
+    }
+    total = page.total;
+    all.push(...page.items);
+    next = page.next;
   }
+  if (all.length !== total) throw new Error("Incomplete Spotify collection. Retry sync.");
   return all;
+}
+
+export async function fetchAllLikedSongs(): Promise<SpotifySavedTrackItem[]> {
+  const items = await readAll<SpotifySavedTrackItem>("/me/tracks?limit=50");
+  if (items.some(i => !i?.track?.uri) || new Set(items.map(i => i.track.uri)).size !== items.length) {
+    throw new Error("Missing or duplicate track in Spotify snapshot. Retry sync.");
+  }
+  return items;
+}
+
+export async function archiveContents(id: string): Promise<Set<string>> {
+  type Item = { uri: string };
+  const items = await readAll<{ item?: Item; track?: Item }>(`/playlists/${id}/items?limit=50`);
+  return new Set(items.map(row => (row.item || row.track)?.uri || ""));
+}
+
+export async function savedUris(uris: string[]): Promise<Set<string>> {
+  const result = new Set<string>();
+  for (const batch of chunk(uris, 40)) {
+    const flags = await spotifyFetch<boolean[]>("/me/library/contains", {
+      params: { uris: batch.join(",") },
+    });
+    if (!Array.isArray(flags) || flags.length !== batch.length || flags.some(v => typeof v !== "boolean")) {
+      throw new Error("Incomplete Spotify membership check");
+    }
+    flags.forEach((saved, i) => { if (saved) result.add(batch[i]); });
+  }
+  return result;
 }
 
 /** 2026 Spotify Web API: DELETE /v1/me/library?uris=... (max 40 URIs/request) */
@@ -258,7 +301,7 @@ export async function fetchTopTracks(
       album?: { name?: string; images?: Array<{ url: string }> };
     }>;
   }>("/me/top/tracks", { params: { time_range: timeRange, limit: 50 } });
-  return (res?.items || []).map((t) => ({
+  return res.items.map((t) => ({
     uri: t.uri,
     name: t.name,
     primary_artist: t.artists?.[0]?.name || "",
@@ -278,7 +321,7 @@ export async function fetchTopArtists(
       images?: Array<{ url: string }>;
     }>;
   }>("/me/top/artists", { params: { time_range: timeRange, limit: 50 } });
-  return (res?.items || []).map((a) => ({
+  return res.items.map((a) => ({
     id: a.id,
     uri: a.uri,
     name: a.name,
@@ -295,14 +338,17 @@ export async function captureAlgoSnapshot(): Promise<void> {
     mediumArtists,
     longArtists,
   ] = await Promise.all([
-    fetchTopTracks("short_term").catch(() => []),
-    fetchTopTracks("medium_term").catch(() => []),
-    fetchTopTracks("long_term").catch(() => []),
-    fetchTopArtists("short_term").catch(() => []),
-    fetchTopArtists("medium_term").catch(() => []),
-    fetchTopArtists("long_term").catch(() => []),
+    fetchTopTracks("short_term"),
+    fetchTopTracks("medium_term"),
+    fetchTopTracks("long_term"),
+    fetchTopArtists("short_term"),
+    fetchTopArtists("medium_term"),
+    fetchTopArtists("long_term"),
   ]);
 
+  if (![shortTracks, mediumTracks, longTracks, shortArtists, mediumArtists, longArtists].some(a => a.length)) {
+    throw new Error("Spotify returned no top items");
+  }
   const sql = await ensureSchema();
   await sql`
     INSERT INTO algo_snapshots (

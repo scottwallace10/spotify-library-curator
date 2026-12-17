@@ -25,13 +25,13 @@ export async function GET(request: Request) {
     });
 
     const allowedId = process.env.ALLOWED_SPOTIFY_USER_ID?.trim();
-    if (allowedId && me.id !== allowedId) {
+    if (!me.id?.trim() || (allowedId && me.id !== allowedId)) {
       return NextResponse.redirect(new URL("/?error=unauthorized_account", url.origin));
     }
 
     const expiresAt = Math.floor(Date.now() / 1000) + (tokens.expires_in || 3600);
     const sql = await ensureSchema();
-    await sql`
+    const updated = await sql`
       UPDATE app_settings
       SET spotify_user_id = ${me.id},
           display_name = ${me.display_name || me.id},
@@ -39,9 +39,13 @@ export async function GET(request: Request) {
           refresh_token = ${tokens.refresh_token},
           token_expires_at = ${expiresAt},
           scopes = ${tokens.scope || ""}
-      WHERE id = 1
+      WHERE id = 1 AND (spotify_user_id IS NULL OR spotify_user_id = ${me.id})
+      RETURNING id
     `;
 
+    if (!updated.length) {
+      return NextResponse.redirect(new URL("/?error=unauthorized_account", url.origin));
+    }
     await setSessionCookie(me.id, me.display_name || me.id);
     return NextResponse.redirect(new URL("/", url.origin));
   } catch (err) {

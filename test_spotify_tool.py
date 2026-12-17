@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import library_store
+from mutation_journal import Journal
 import playback_watcher
 import spotify_client
 import spotify_tool
@@ -410,6 +411,7 @@ class TestCLIHelpersAndDryRun(unittest.TestCase):
             )
 
             fake_client = mock.MagicMock()
+            fake_client.check_library_contains.side_effect = [{t1["uri"]: True}, {t1["uri"]: False}]
             fake_client.remove_from_library.return_value = 1
             fake_client.save_to_library.return_value = 1
 
@@ -437,6 +439,116 @@ class TestCLIHelpersAndDryRun(unittest.TestCase):
                 fake_client.save_to_library.assert_called_once_with(
                     ["spotify:track:4iV5W9uYEdYUVa79Axb7Rh"]
                 )
+
+
+class TestAuditRegressions(unittest.TestCase):
+    def test_membership_check_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = spotify_client.SpotifyClient("fixture", Path(tmp) / "tokens")
+            with mock.patch.object(client, "request", return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                    client.check_library_contains(["spotify:track:test"])
+
+    def test_undo_preserves_prior_membership_and_recovers_interrupted_batch(self):
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted), tempfile.TemporaryDirectory() as tmp:
+                client = mock.Mock()
+                saved = {"old"}
+                client.check_library_contains.side_effect = lambda us: {u: u in saved for u in us}
+                client.remove_from_library.side_effect = saved.difference_update
+
+                def send(batch):
+                    if len(batch) == 40 or accepted:
+                        saved.update(batch)
+                    if len(batch) < 40:
+                        raise TimeoutError("unknown response")
+
+                client.save_to_library.side_effect = send
+                journal = Journal(Path(tmp), client)
+                with self.assertRaises(TimeoutError):
+                    journal.library("like", ["old"] + [str(i) for i in range(41)])
+                row = library_store.load_mutations(Path(tmp))[0]
+                self.assertEqual(len(row["uris"]), 40)
+                self.assertEqual(row["pending"], ["40"])
+                recovered = Journal(Path(tmp), client)
+                self.assertEqual(len(recovered.records[0]["uris"]), 41 if accepted else 40)
+                recovered.undo(0)
+                self.assertEqual(saved, {"old"})
+                recovered.library("like", ["old"])
+                recovered.undo(2)
+                self.assertEqual(saved, {"old"})
+
+    def test_playlist_undo_preserves_positions_and_detects_other_edits(self):
+        a, b, c = ["spotify:track:" + k for k in "abc"]
+        for action in ("playlist_dedupe", "playlist_remove", "playlist_add"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                client = mock.Mock()
+                before = [b, a, c, a, b]
+                order = before.copy()
+                client.get_playlist_items.side_effect = lambda _: [{"item": {"uri": u}} for u in order]
+
+                def add(_, batch, position=None):
+                    index = len(order) if position is None else position
+                    order[index:index] = batch
+
+                def remove(_, batch):
+                    order[:] = [u for u in order if u not in batch]
+
+                client.add_playlist_items.side_effect = add
+                client.remove_playlist_items.side_effect = remove
+                journal = Journal(Path(tmp), client)
+                journal.playlist(action, "list", "Test", [a, b])
+                if action == "playlist_dedupe":
+                    self.assertEqual(order, [b, a, c])
+                order.append(c)
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    journal.undo(0)
+                order.pop()
+                journal.undo(0)
+                self.assertEqual(order, before)
+
+    def test_seek_and_explicit_skip_are_not_completions(self):
+        tracker = playback_watcher.PlaybackTracker()
+        payload = TestPlaybackWatcher()._payload
+        tracker.poll(payload("a", "Song", 0, 180000), now_ts=0)
+        tracker.poll(payload("a", "Song", 175000, 180000), now_ts=10)
+        event = tracker.poll(payload("b", "Next", 0), now_ts=15)[0]
+        self.assertEqual(event["ms_played"], 15000)
+        self.assertTrue(event["skipped"])
+        result = library_store._classify_stream_outcome({"ms_played": 170000, "skipped": True}, 180000)
+        self.assertEqual(result[:2], (True, False))
+
+    def test_reauth_preserves_webhook_and_shutdown_queues_final_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            config = folder / ".env"
+            config.write_text("WATCH_WEBHOOK_URL=https://example.invalid\nWATCH_INGEST_TOKEN=test\n")
+            with (
+                mock.patch.object(spotify_tool, "ENV_PATH", config),
+                mock.patch.object(spotify_tool, "DATA_DIR", folder),
+                mock.patch.object(spotify_tool, "WATCH_LOG_PATH", folder / "watch.jsonl"),
+                mock.patch.dict(spotify_tool.os.environ, {}, clear=True),
+                mock.patch.object(spotify_tool, "SpotifyClient") as factory,
+                mock.patch.object(spotify_tool.signal, "signal"),
+                mock.patch.object(spotify_tool.time, "sleep", side_effect=KeyboardInterrupt),
+            ):
+                factory.return_value.get_me.return_value = {"id": "fixture"}
+                factory.return_value.get_currently_playing.return_value = TestPlaybackWatcher()._payload("a", "A", 4000)
+                spotify_tool.main(["auth", "--client-id", "fixture", "--no-browser"])
+                self.assertIn("WATCH_INGEST_TOKEN=test", config.read_text())
+                self.assertIn("WATCH_WEBHOOK_URL=https://example.invalid", config.read_text())
+                spotify_tool.main(["watch"])
+                self.assertEqual((folder / "watch.jsonl").read_text(), (folder / "pending_webhook.jsonl").read_text())
+
+    def test_exports_preserve_origin_and_utc(self):
+        for raw in [
+            {"artistName": "Band", "trackName": "Song", "endTime": "2026-01-01 00:00", "msPlayed": 90000},
+            {"spotify_track_uri": "spotify:track:test", "ts": "2026-01-01T00:00:00Z", "ms_played": 90000},
+        ]:
+            event = library_store._normalize_stream_row(raw)
+            self.assertEqual(event["ts"], "2026-01-01T00:00:00Z")
+            self.assertEqual(event["source"], "spotify_export")
+            self.assertEqual(event["context_type"], "spotify_export")
 
 
 if __name__ == "__main__":

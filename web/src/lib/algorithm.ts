@@ -7,9 +7,9 @@ export interface ContextGrade {
   starts: number;
   skips: number;
   skip_rate: number;
-  avg_completion: number;
+  avg_completion: number | null;
   avg_listen_s: number;
-  grade: "A" | "B" | "C" | "D" | "F";
+  grade: "A" | "B" | "C" | "D" | "F" | null;
 }
 
 export interface ArtistDriftItem {
@@ -26,7 +26,7 @@ export interface StopPushingArtist {
   starts: number;
   skips: number;
   skip_rate: number;
-  avg_completion: number;
+  avg_completion: number | null;
   in_liked: boolean;
 }
 
@@ -127,7 +127,7 @@ export function analyzeAlgorithm(
   // 2. Source Context Grading (Autoplay vs Liked Songs vs Playlists vs Albums)
   const byContext = new Map<
     string,
-    { starts: number; skips: number; totalComp: number; totalMs: number }
+    { starts: number; skips: number; measured: number; totalComp: number; totalMs: number }
   >();
   let discoveryPlays = 0;
   let discoveryFinished = 0;
@@ -135,15 +135,18 @@ export function analyzeAlgorithm(
   // Track artist skip behavior outside Liked Songs ("Stop pushing these")
   const pushStats = new Map<
     string,
-    { display: string; starts: number; skips: number; totalComp: number }
+    { display: string; starts: number; skips: number; measured: number; totalComp: number }
   >();
 
   for (const ev of events) {
     const ctx = ev.context_type || (ev.source === "spotify_export" ? "spotify_export" : "autoplay");
-    const bucket = byContext.get(ctx) || { starts: 0, skips: 0, totalComp: 0, totalMs: 0 };
+    const bucket = byContext.get(ctx) || { starts: 0, skips: 0, measured: 0, totalComp: 0, totalMs: 0 };
     bucket.starts += 1;
     if (ev.skipped) bucket.skips += 1;
-    bucket.totalComp += Number(ev.completion || 0);
+    if (ev.completion !== null) {
+      bucket.totalComp += ev.completion;
+      bucket.measured++;
+    }
     bucket.totalMs += Number(ev.ms_played || 0);
     byContext.set(ctx, bucket);
 
@@ -160,11 +163,14 @@ export function analyzeAlgorithm(
         display: ev.artist,
         starts: 0,
         skips: 0,
-        totalComp: 0,
+        measured: 0, totalComp: 0,
       };
       p.starts += 1;
       if (ev.skipped) p.skips += 1;
-      p.totalComp += Number(ev.completion || 0);
+      if (ev.completion !== null) {
+        p.totalComp += ev.completion;
+        p.measured++;
+      }
       pushStats.set(akey, p);
     }
   }
@@ -172,7 +178,7 @@ export function analyzeAlgorithm(
   const sourceGrades: ContextGrade[] = [...byContext.entries()]
     .map(([ctx, b]) => {
       const skipRate = b.starts > 0 ? Number((b.skips / b.starts).toFixed(3)) : 0;
-      const avgComp = b.starts > 0 ? Number((b.totalComp / b.starts).toFixed(3)) : 0;
+      const avgComp = b.measured ? Number((b.totalComp / b.measured).toFixed(3)) : null;
       const avgListenS = b.starts > 0 ? Number((b.totalMs / b.starts / 1000).toFixed(1)) : 0;
       return {
         context: ctx,
@@ -182,7 +188,7 @@ export function analyzeAlgorithm(
         skip_rate: skipRate,
         avg_completion: avgComp,
         avg_listen_s: avgListenS,
-        grade: gradeFromMetrics(skipRate, avgComp),
+        grade: avgComp === null ? null : gradeFromMetrics(skipRate, avgComp),
       };
     })
     .sort((a, b) => b.starts - a.starts);
@@ -193,7 +199,7 @@ export function analyzeAlgorithm(
       starts: p.starts,
       skips: p.skips,
       skip_rate: Number((p.skips / p.starts).toFixed(3)),
-      avg_completion: Number((p.totalComp / p.starts).toFixed(3)),
+      avg_completion: p.measured ? Number((p.totalComp / p.measured).toFixed(3)) : null,
       in_liked: likedArtistCounts.has(akey),
     }))
     .filter((a) => a.skips >= 2 && a.skip_rate >= 0.5)

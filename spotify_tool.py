@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -25,7 +26,6 @@ from library_store import (
     load_mutations,
     load_snapshot,
     load_streaming_history,
-    log_mutation,
     match_liked_songs_with_history,
     normalize_playlist,
     normalize_saved_album,
@@ -33,6 +33,7 @@ from library_store import (
     save_snapshot,
     select_duplicates_to_prune,
 )
+from mutation_journal import Journal
 from playback_watcher import (
     PlaybackTracker,
     append_watch_event,
@@ -204,11 +205,12 @@ def cmd_auth(args: argparse.Namespace) -> int:
         return 1
 
     # Persist client ID in .env for future commands if not already saved
-    if not ENV_PATH.exists() or args.client_id:
-        ENV_PATH.write_text(
-            f"SPOTIFY_CLIENT_ID={client_id}\nSPOTIFY_REDIRECT_URI={redirect_uri}\n",
-            encoding="utf-8",
-        )
+    if not ENV_PATH.exists() or args.client_id or args.redirect_uri:
+        config = {"SPOTIFY_CLIENT_ID": client_id, "SPOTIFY_REDIRECT_URI": redirect_uri}
+        lines = ENV_PATH.read_text(encoding="utf-8").splitlines() if ENV_PATH.exists() else []
+        lines = [line for line in lines if line.partition("=")[0].strip() not in config]
+        lines.extend(f"{k}={v}" for k, v in config.items())
+        ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
         try:
             os.chmod(ENV_PATH, 0o600)
         except OSError:
@@ -480,28 +482,22 @@ def cmd_library_mutate(args: argparse.Namespace, action: str) -> int:
         return 0
 
     client = build_client(args)
-    if action == "unlike":
-        count = client.remove_from_library(uris)
-    else:
-        count = client.save_to_library(uris)
-
-    log_mutation(
-        DATA_DIR,
-        {
-            "action": action,
-            "uris": uris,
-            "tracks": [{"uri": u, "label": labels.get(u, "")} for u in uris],
-            "reverted": False,
-        },
+    changed = Journal(DATA_DIR, client).library(
+        action, uris, tracks=[{"uri": u, "label": labels.get(u, "")} for u in uris]
     )
-    _update_local_liked_after_mutation(DATA_DIR, action, uris)
+    count = len(changed)
+    _update_local_liked_after_mutation(DATA_DIR, action, changed)
     print(f"\nApplied! Updated {count} item(s) via Spotify /me/library.")
     print("Logged to data/mutations.jsonl (reversible via `python3 spotify_tool.py undo`).")
     return 0
 
 
 def cmd_undo(args: argparse.Namespace) -> int:
-    records = load_mutations(DATA_DIR)
+    journal = Journal(DATA_DIR, build_client(args)) if args.apply else None
+    records = journal.records if journal else load_mutations(DATA_DIR)
+    if records and "pending" in records[-1]:
+        print("Pending request. Undo will check Spotify membership before proceeding.")
+        return 0
     target_idx: int | None = None
     for idx in range(len(records) - 1, -1, -1):
         if not records[idx].get("reverted") and records[idx].get("action") in (
@@ -509,6 +505,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
             "like",
             "playlist_add",
             "playlist_remove",
+            "playlist_dedupe",
         ):
             target_idx = idx
             break
@@ -518,12 +515,16 @@ def cmd_undo(args: argparse.Namespace) -> int:
         return 0
 
     rec = records[target_idx]
+    if "intended" not in rec:
+        print("Legacy log lacks original membership or positions. Review the URIs manually.", file=sys.stderr)
+        return 1
     action = rec["action"]
     uris: list[str] = rec.get("uris") or []
     labels = {t["uri"]: t.get("label", "") for t in (rec.get("tracks") or []) if "uri" in t}
     labels.update(lookup_track_labels(DATA_DIR))
 
     reverse_map = {
+        "playlist_dedupe": ("playlist_restore", "RESTORE original playlist order and copies"),
         "unlike": ("like", "RE-ADD to Liked Songs / Library"),
         "like": ("unlike", "REMOVE from Liked Songs / Library"),
         "playlist_add": ("playlist_remove", f"REMOVE from playlist {rec.get('playlist_name', rec.get('playlist_id'))}"),
@@ -538,33 +539,10 @@ def cmd_undo(args: argparse.Namespace) -> int:
         print("\nDRY RUN — no changes made. Re-run with `undo --apply` to execute.")
         return 0
 
-    client = build_client(args)
-    if rev_action == "like":
-        client.save_to_library(uris)
-    elif rev_action == "unlike":
-        client.remove_from_library(uris)
+    assert journal is not None
+    journal.undo(target_idx)
+    if rev_action == "unlike":
         _update_local_liked_after_mutation(DATA_DIR, "unlike", uris)
-    elif rev_action == "playlist_add":
-        client.add_playlist_items(rec["playlist_id"], uris)
-    elif rev_action == "playlist_remove":
-        client.remove_playlist_items(rec["playlist_id"], uris)
-
-    # Mark original record as reverted and append an undo log entry
-    records[target_idx]["reverted"] = True
-    records.append(
-        {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "action": f"undo_{action}",
-            "uris": uris,
-            "playlist_id": rec.get("playlist_id"),
-            "reverted": True,
-        }
-    )
-    mut_path = DATA_DIR / "mutations.jsonl"
-    mut_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
-        encoding="utf-8",
-    )
     print("\nUndo complete. Run `sync` if you want to refresh your local snapshot.")
     return 0
 
@@ -723,7 +701,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             until=None,
             min_seconds=30,
             skip_threshold=0.5,
-            complete_threshold=0.8,
+            complete_threshold=0.85,
             max_plays=None,
             not_played_since=None,
             min_skip_rate=0.5,
@@ -820,6 +798,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
         ev = tracker.flush()
         if ev:
             append_watch_event(log_path, ev)
+            if webhook_url and ingest_token:
+                append_watch_event(queue_path, ev)
             pct = int(round(ev["completion"] * 100))
             print(
                 f"\nFlushed final session: {ev['artist']} — {ev['track']} ({pct}%)"
@@ -961,23 +941,13 @@ def cmd_playlist_create(args: argparse.Namespace) -> int:
         return 0
 
     client = build_client(args)
+    journal = Journal(DATA_DIR, client)
     created = client.create_playlist(args.name, description=args.description, public=args.public)
     pl_id = created["id"]
     print(f"\nCreated playlist: {created.get('name')} (id={pl_id})")
     if uris:
-        added = client.add_playlist_items(pl_id, uris)
-        log_mutation(
-            DATA_DIR,
-            {
-                "action": "playlist_add",
-                "playlist_id": pl_id,
-                "playlist_name": created.get("name"),
-                "uris": uris,
-                "tracks": [{"uri": u, "label": labels.get(u, "")} for u in uris],
-                "reverted": False,
-            },
-        )
-        print(f"Added {added} track(s) to playlist.")
+        journal.playlist("playlist_add", pl_id, created.get("name"), uris)
+        print(f"Added {len(uris)} track(s) to playlist.")
     return 0
 
 
@@ -1000,22 +970,8 @@ def cmd_playlist_modify(args: argparse.Namespace, action: str) -> int:
         return 0
 
     client = build_client(args)
-    if action == "playlist_add":
-        count = client.add_playlist_items(pl["id"], uris)
-    else:
-        count = client.remove_playlist_items(pl["id"], uris)
-
-    log_mutation(
-        DATA_DIR,
-        {
-            "action": action,
-            "playlist_id": pl["id"],
-            "playlist_name": pl["name"],
-            "uris": uris,
-            "tracks": [{"uri": u, "label": labels.get(u, "")} for u in uris],
-            "reverted": False,
-        },
-    )
+    Journal(DATA_DIR, client).playlist(action, pl["id"], pl["name"], uris)
+    count = len(uris)
     print(f"\nApplied! Modified {count} item(s) in '{pl['name']}'.")
     return 0
 
@@ -1063,9 +1019,7 @@ def cmd_playlist_dedupe(args: argparse.Namespace) -> int:
         return 0
 
     client = build_client(args)
-    # DELETE removes every occurrence of each URI; re-adding restores exactly one copy.
-    client.remove_playlist_items(pl["id"], exact_dup_uris)
-    client.add_playlist_items(pl["id"], exact_dup_uris)
+    Journal(DATA_DIR, client).playlist("playlist_dedupe", pl["id"], pl["name"], exact_dup_uris)
     print(f"\nDeduplicated {len(exact_dup_uris)} URI(s) in '{pl['name']}'. Run `sync` to refresh snapshot.")
     return 0
 
@@ -1160,7 +1114,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--until", help="Only count plays on/before YYYY-MM-DD")
     p_hist.add_argument("--min-seconds", type=int, default=30, help="Min seconds for a non-skipped play (default: 30)")
     p_hist.add_argument("--skip-threshold", type=float, default=0.5, help="Fraction of song below which a play counts as skipped (default: 0.5)")
-    p_hist.add_argument("--complete-threshold", type=float, default=0.8, help="Fraction of song at/above which a play counts as completed (default: 0.8)")
+    p_hist.add_argument("--complete-threshold", type=float, default=0.85, help="Fraction of song at/above which a play counts as completed (default: 0.85)")
     p_hist.add_argument("--max-plays", type=int, help="Flag Liked Songs with <= N non-skipped plays in window")
     p_hist.add_argument("--not-played-since", help="Flag Liked Songs not completed/played since YYYY-MM-DD")
     p_hist.add_argument("--min-skip-rate", type=float, help="Flag Liked Songs with skip rate >= R (e.g. 0.6 for 60%%)")
@@ -1231,7 +1185,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    lock = None
     try:
+        if getattr(args, "apply", False):
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            lock = (DATA_DIR / ".mutation.lock").open("a")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == "auth":
             return cmd_auth(args)
         if args.command == "sync":
@@ -1265,9 +1224,12 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_playlist_modify(args, "playlist_remove")
             if args.playlist_cmd == "dedupe":
                 return cmd_playlist_dedupe(args)
-    except (SpotifyAPIError, FileNotFoundError, ValueError, RuntimeError, TimeoutError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if lock:
+            lock.close()
     return 0
 
 

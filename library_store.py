@@ -329,6 +329,7 @@ def _normalize_stream_row(row: dict[str, Any], *, min_ms: int = 0) -> dict[str, 
         return {
             "ts": ts,
             "date": str(row.get("date") or ts[:10]),
+            "album": str(row.get("album") or ""),
             "ms_played": ms,
             "duration_ms": int(row.get("duration_ms") or 0),
             "uri": str(row.get("uri") or ""),
@@ -358,9 +359,12 @@ def _normalize_stream_row(row: dict[str, Any], *, min_ms: int = 0) -> dict[str, 
             "date": ts[:10],
             "ms_played": ms,
             "duration_ms": 0,
+            "source": "spotify_export",
+            "context_type": "spotify_export",
             "uri": uri,
             "artist": artist,
             "track": track,
+            "album": row.get("master_metadata_album_album_name") or "",
             "skipped": bool(skipped_val) if isinstance(skipped_val, bool) else None,
             "reason_end": str(row.get("reason_end") or ""),
         }
@@ -373,6 +377,8 @@ def _normalize_stream_row(row: dict[str, Any], *, min_ms: int = 0) -> dict[str, 
         artist = row.get("artistName") or ""
         track = row.get("trackName") or ""
         ts = (row.get("endTime") or "").replace(" ", "T")
+        if len(ts) == 16:
+            ts += ":00Z"
         if not (artist and track):
             return None
         return {
@@ -380,6 +386,8 @@ def _normalize_stream_row(row: dict[str, Any], *, min_ms: int = 0) -> dict[str, 
             "date": ts[:10],
             "ms_played": ms,
             "duration_ms": 0,
+            "source": "spotify_export",
+            "context_type": "spotify_export",
             "uri": "",
             "artist": artist,
             "track": track,
@@ -463,7 +471,7 @@ def _classify_stream_outcome(
     duration_ms: int,
     *,
     skip_threshold: float = 0.5,
-    complete_threshold: float = 0.8,
+    complete_threshold: float = 0.85,
     min_play_ms: int = 30_000,
 ) -> tuple[bool, bool, bool, float | None]:
     """Return (is_skipped, is_completed, is_meaningful_play, completion_ratio)."""
@@ -473,16 +481,12 @@ def _classify_stream_outcome(
     reason_end = (stream.get("reason_end") or "").lower()
     explicit_skipped = stream.get("skipped")
 
-    is_completed = reason_end == "trackdone" or (ratio is not None and ratio >= complete_threshold)
-
-    if explicit_skipped is True or reason_end == "fwdbtn":
-        is_skipped = not is_completed
-    elif is_completed:
-        is_skipped = False
-    elif ratio is not None:
-        is_skipped = ratio < skip_threshold
-    else:
-        is_skipped = ms < min_play_ms
+    is_skipped = explicit_skipped is True or reason_end == "fwdbtn"
+    is_completed = not is_skipped and (
+        reason_end == "trackdone" or (ratio is not None and ratio >= complete_threshold)
+    )
+    if not is_completed and explicit_skipped is None and reason_end != "fwdbtn":
+        is_skipped = ratio < skip_threshold if ratio is not None else ms < min_play_ms
 
     is_meaningful_play = (not is_skipped) and (is_completed or ms >= min_play_ms)
     return is_skipped, is_completed, is_meaningful_play, ratio
@@ -495,7 +499,7 @@ def match_liked_songs_with_history(
     since: str | None = None,
     until: str | None = None,
     skip_threshold: float = 0.5,
-    complete_threshold: float = 0.8,
+    complete_threshold: float = 0.85,
     min_play_ms: int = 30_000,
 ) -> list[dict[str, Any]]:
     """Compute per-track play counts, skips, skip rate, avg listen time, and completion %."""

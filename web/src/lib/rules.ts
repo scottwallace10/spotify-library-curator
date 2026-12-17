@@ -28,7 +28,7 @@ export interface NormalizedIncomingEvent {
   album: string;
   duration_ms: number;
   ms_played: number;
-  completion: number;
+  completion: number | null;
   skipped: boolean;
   reason_end: string;
   source: string;
@@ -63,7 +63,7 @@ export function normalizeIncomingEvent(raw: Record<string, unknown>): Normalized
     msPlayed = Number(raw.ms_played || 0);
     reasonEnd = String(raw.reason_end || "");
     source = String(raw.source || "live_watch");
-    contextType = String(raw.context_type || "autoplay");
+    contextType = String(raw.context_type || (source === "spotify_export" ? "spotify_export" : "autoplay"));
     contextUri = String(raw.context_uri || "");
     playedAt = String(raw.ts || raw.played_at || new Date().toISOString());
     if (typeof raw.skipped === "boolean") explicitSkipped = raw.skipped;
@@ -92,7 +92,7 @@ export function normalizeIncomingEvent(raw: Record<string, unknown>): Normalized
     return null;
   }
 
-  if (msPlayed <= 0 || (!uri && (!artist || !track)) || !playedAt) return null;
+  if (!Number.isFinite(msPlayed) || !Number.isFinite(durationMs) || msPlayed <= 0 || (!uri && (!artist || !track)) || !playedAt) return null;
 
   const parsedDate = new Date(playedAt);
   if (Number.isNaN(parsedDate.getTime())) return null;
@@ -103,16 +103,16 @@ export function normalizeIncomingEvent(raw: Record<string, unknown>): Normalized
       ? Math.max(0, Math.min(1, raw.completion))
       : durationMs > 0
       ? Math.min(1, msPlayed / durationMs)
-      : 0;
+      : null;
 
   let skipped = false;
-  if (explicitSkipped !== null) {
+  if (reasonEnd.toLowerCase() === "fwdbtn") {
+    skipped = true;
+  } else if (explicitSkipped !== null) {
     skipped = explicitSkipped;
   } else if (reasonEnd.toLowerCase() === "trackdone") {
     skipped = false;
-  } else if (reasonEnd.toLowerCase() === "fwdbtn") {
-    skipped = true;
-  } else if (durationMs > 0) {
+  } else if (completion !== null) {
     skipped = completion < 0.5;
   } else {
     skipped = msPlayed < 30_000;
@@ -129,7 +129,7 @@ export function normalizeIncomingEvent(raw: Record<string, unknown>): Normalized
     album,
     duration_ms: Math.round(durationMs),
     ms_played: Math.round(msPlayed),
-    completion: Number(completion.toFixed(3)),
+    completion: completion === null ? null : Number(completion.toFixed(3)),
     skipped,
     reason_end: reasonEnd,
     source,
@@ -137,6 +137,13 @@ export function normalizeIncomingEvent(raw: Record<string, unknown>): Normalized
     context_uri: contextUri,
     played_at: isoTs,
   };
+}
+
+function classify(ev: PlayEventRow, ratio: number | null) {
+  const reason = ev.reason_end.toLowerCase();
+  const isSkip = ev.skipped || reason === "fwdbtn";
+  const isDone = !isSkip && (reason === "trackdone" || (ratio !== null && ratio >= 0.85));
+  return { isDone, isSkip };
 }
 
 export interface EnrichedTrack extends LikedTrackRow {
@@ -150,6 +157,7 @@ export interface EnrichedTrack extends LikedTrackRow {
   total_minutes: number;
   last_played: string | null;
   flagged: boolean;
+  stale_review: boolean;
   flag_reason: string | null;
 }
 
@@ -157,25 +165,15 @@ export function enrichTracksWithStats(
   tracks: LikedTrackRow[],
   events: PlayEventRow[],
   settings: AppSettings,
-  now: Date = new Date()
+  now: Date = new Date(),
+  history?: { covered: boolean; latest: Map<string, string> }
 ): EnrichedTrack[] {
-  const byKey = new Map<string, PlayEventRow[]>();
   const byUri = new Map<string, PlayEventRow[]>();
-
   for (const ev of events) {
-    if (ev.uri) {
-      const list = byUri.get(ev.uri) || [];
-      list.push(ev);
-      byUri.set(ev.uri, list);
-    }
-    const akey = canonicalText(ev.artist || "");
-    const tkey = canonicalTitle(ev.track || "");
-    if (akey && tkey) {
-      const k = `${akey}::${tkey}`;
-      const list = byKey.get(k) || [];
-      list.push(ev);
-      byKey.set(k, list);
-    }
+    if (!ev.uri) continue;
+    const list = byUri.get(ev.uri) || [];
+    list.push(ev);
+    byUri.set(ev.uri, list);
   }
 
   const nowMs = now.getTime();
@@ -183,8 +181,7 @@ export function enrichTracksWithStats(
   const staleCutoffMs = nowMs - settings.stale_days * 86_400_000;
 
   return tracks.map((t) => {
-    const key = `${canonicalText(t.primary_artist)}::${canonicalTitle(t.name)}`;
-    const matched = byKey.get(key) || byUri.get(t.uri) || [];
+    const matched = byUri.get(t.uri) || [];
 
     let starts = 0;
     let plays = 0;
@@ -193,7 +190,6 @@ export function enrichTracksWithStats(
     let totalMs = 0;
     const ratios: number[] = [];
     let lastPlayed: string | null = null;
-    let lastCompletedMs = 0;
 
     for (const ev of matched) {
       starts += 1;
@@ -203,20 +199,11 @@ export function enrichTracksWithStats(
       const ratio = effDur > 0 ? Math.min(1, ms / effDur) : ev.completion || null;
       if (ratio !== null) ratios.push(ratio);
 
-      const isDone =
-        ev.reason_end.toLowerCase() === "trackdone" || (ratio !== null && ratio >= 0.8);
-      const isSkip = isDone
-        ? false
-        : ev.skipped ||
-          ev.reason_end.toLowerCase() === "fwdbtn" ||
-          (ratio !== null ? ratio < 0.5 : ms < 30_000);
-
+      const { isDone, isSkip } = classify(ev, ratio);
       if (isSkip) skips += 1;
       if (isDone) completed += 1;
       if (!isSkip && (isDone || ms >= 30_000)) {
         plays += 1;
-        const tsMs = new Date(ev.played_at).getTime();
-        if (!Number.isNaN(tsMs) && tsMs > lastCompletedMs) lastCompletedMs = tsMs;
       }
       if (!lastPlayed || ev.played_at > lastPlayed) {
         lastPlayed = ev.played_at;
@@ -234,7 +221,10 @@ export function enrichTracksWithStats(
     let flagged = false;
     let flagReason: string | null = null;
     const addedMs = t.added_at ? new Date(t.added_at).getTime() : 0;
-    const outsideGrace = !addedMs || addedMs <= graceCutoffMs;
+    const outsideGrace = addedMs > 0 && addedMs <= graceCutoffMs;
+    let staleReview = false;
+    const recorded = history?.latest.get(t.uri);
+    const latest = recorded && (!lastPlayed || new Date(recorded) > new Date(lastPlayed)) ? recorded : lastPlayed;
 
     if (!t.pinned && t.active && outsideGrace) {
       if (
@@ -253,12 +243,16 @@ export function enrichTracksWithStats(
         flagReason = `Avg completion ${Math.round(avgCompletion * 100)}% (${starts} starts)`;
       } else if (
         settings.rule_mode === "skip_or_stale" &&
-        (lastCompletedMs === 0 || lastCompletedMs < staleCutoffMs)
+        addedMs <= staleCutoffMs &&
+        (!latest || new Date(latest).getTime() < staleCutoffMs)
       ) {
-        flagged = true;
-        flagReason = lastCompletedMs === 0
-          ? `0 full plays in ${settings.stale_days}d`
-          : `No play in >${settings.stale_days}d`;
+        // A truncated event list or a gap in observation is never removal evidence.
+        if (history?.covered && recorded && latest) {
+          flagged = true;
+          flagReason = `No recorded starts in ${settings.stale_days}d`;
+        } else {
+          staleReview = true;
+        }
       }
     }
 
@@ -272,7 +266,8 @@ export function enrichTracksWithStats(
       avg_listen_s: avgListenS,
       avg_completion: avgCompletion,
       total_minutes: Number((totalMs / 60_000).toFixed(1)),
-      last_played: lastPlayed,
+      last_played: latest,
+      stale_review: staleReview,
       flagged,
       flag_reason: flagReason,
     };
@@ -301,7 +296,7 @@ export function findAutoLikeCandidates(
   events: PlayEventRow[],
   settings: AppSettings,
   blockedUris: Set<string>,
-  unrestoredRemovedUris: Set<string>
+  unrestoredRemovedUris: Set<string> = new Set()
 ): AutoLikeCandidate[] {
   const likedUris = new Set(activeLiked.map((t) => t.uri));
   const likedKeys = new Set(
@@ -311,7 +306,7 @@ export function findAutoLikeCandidates(
     Array.isArray(settings.excluded_context_uris) ? settings.excluded_context_uris : []
   );
 
-  // Group non-liked track plays by canonical (artist, track) using the latest valid track URI
+  // Require all qualifying listens to belong to the same recording.
   const groups = new Map<
     string,
     {
@@ -324,13 +319,14 @@ export function findAutoLikeCandidates(
       completed: number;
       skips: number;
       totalComp: number;
+      measured: number;
       totalMs: number;
       lastPlayed: string;
     }
   >();
 
   for (const ev of events) {
-    if (!ev.uri || !ev.uri.startsWith("spotify:track:")) continue;
+    if (!/^spotify:track:[A-Za-z0-9]+$/.test(ev.uri)) continue;
     if (ev.context_uri && excludedContexts.has(ev.context_uri)) continue;
     if (likedUris.has(ev.uri) || blockedUris.has(ev.uri) || unrestoredRemovedUris.has(ev.uri)) {
       continue;
@@ -338,8 +334,8 @@ export function findAutoLikeCandidates(
 
     const akey = canonicalText(ev.artist || "");
     const tkey = canonicalTitle(ev.track || "");
-    const key = akey && tkey ? `${akey}::${tkey}` : ev.uri;
-    if (akey && tkey && likedKeys.has(key)) continue;
+    if (akey && tkey && likedKeys.has(`${akey}::${tkey}`)) continue;
+    const key = ev.uri;
 
     const cur = groups.get(key) || {
       uri: ev.uri,
@@ -351,6 +347,7 @@ export function findAutoLikeCandidates(
       completed: 0,
       skips: 0,
       totalComp: 0,
+      measured: 0,
       totalMs: 0,
       lastPlayed: ev.played_at,
     };
@@ -358,15 +355,12 @@ export function findAutoLikeCandidates(
     cur.starts += 1;
     const ms = Number(ev.ms_played || 0);
     cur.totalMs += ms;
-    const effDur = cur.duration_ms || ev.duration_ms || 0;
-    const ratio = effDur > 0 ? Math.min(1, ms / effDur) : Number(ev.completion || 0);
-    cur.totalComp += ratio;
-
-    const isDone = ev.reason_end.toLowerCase() === "trackdone" || ratio >= 0.8;
-    const isSkip = isDone
-      ? false
-      : ev.skipped || ev.reason_end.toLowerCase() === "fwdbtn" || ratio < 0.5;
-
+    const ratio = ev.duration_ms > 0 ? Math.min(1, ms / ev.duration_ms) : ev.completion || null;
+    if (ratio !== null) {
+      cur.totalComp += ratio;
+      cur.measured += 1;
+    }
+    const { isDone, isSkip } = classify(ev, ratio);
     if (isDone) cur.completed += 1;
     if (isSkip) cur.skips += 1;
     if (ev.played_at > cur.lastPlayed) {
@@ -378,11 +372,12 @@ export function findAutoLikeCandidates(
 
   const out: AutoLikeCandidate[] = [];
   for (const g of groups.values()) {
-    if (g.completed < 1) continue;
+    if (g.completed < 1 || !g.measured) continue;
     const skipRate = Number((g.skips / g.starts).toFixed(3));
-    const avgComp = Number((g.totalComp / g.starts).toFixed(3));
+    const avgComp = Number((g.totalComp / g.measured).toFixed(3));
     const avgListenS = Number((g.totalMs / g.starts / 1000).toFixed(1));
     const qualified =
+      g.measured === g.starts &&
       g.completed >= settings.auto_like_min_completes &&
       skipRate <= settings.auto_like_max_skip_rate &&
       avgComp >= settings.auto_like_min_completion;

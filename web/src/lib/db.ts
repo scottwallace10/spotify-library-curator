@@ -25,6 +25,7 @@ export interface AppSettings {
   excluded_context_uris: string[];
   last_synced_at: string | null;
   last_cron_at: string | null;
+  last_edit_at: string | null;
 }
 
 export interface AutoLikeLogRow {
@@ -73,7 +74,7 @@ export interface PlayEventRow {
   album: string;
   duration_ms: number;
   ms_played: number;
-  completion: number;
+  completion: number | null;
   skipped: boolean;
   reason_end: string;
   source: string;
@@ -174,6 +175,15 @@ export async function ensureSchema(): Promise<NeonQueryFunction<false, false>> {
       await sql`ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS auto_like_max_skip_rate DOUBLE PRECISION NOT NULL DEFAULT 0.25`;
       await sql`ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS auto_like_min_completion DOUBLE PRECISION NOT NULL DEFAULT 0.80`;
       await sql`ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS excluded_context_uris JSONB NOT NULL DEFAULT '[]'::jsonb`;
+      await sql`ALTER TABLE app_settings
+        ADD COLUMN IF NOT EXISTS last_edit_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS edit_owner TEXT,
+        ADD COLUMN IF NOT EXISTS edit_until TIMESTAMPTZ`;
+      await sql`CREATE TABLE IF NOT EXISTS pending_edit (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        payload JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`;
       await sql`INSERT INTO app_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING`;
 
       await sql`
@@ -204,7 +214,7 @@ export async function ensureSchema(): Promise<NeonQueryFunction<false, false>> {
           album TEXT NOT NULL DEFAULT '',
           duration_ms INTEGER NOT NULL DEFAULT 0,
           ms_played INTEGER NOT NULL DEFAULT 0,
-          completion DOUBLE PRECISION NOT NULL DEFAULT 0,
+          completion DOUBLE PRECISION,
           skipped BOOLEAN NOT NULL DEFAULT FALSE,
           reason_end TEXT NOT NULL DEFAULT '',
           source TEXT NOT NULL DEFAULT 'live_watch',
@@ -213,6 +223,7 @@ export async function ensureSchema(): Promise<NeonQueryFunction<false, false>> {
           played_at TIMESTAMPTZ NOT NULL
         )
       `;
+      await sql`ALTER TABLE play_events ALTER COLUMN completion DROP NOT NULL, ALTER COLUMN completion DROP DEFAULT`;
       await sql`ALTER TABLE play_events ADD COLUMN IF NOT EXISTS context_type TEXT NOT NULL DEFAULT ''`;
       await sql`ALTER TABLE play_events ADD COLUMN IF NOT EXISTS context_uri TEXT NOT NULL DEFAULT ''`;
       await sql`CREATE INDEX IF NOT EXISTS idx_play_events_played_at ON play_events (played_at DESC)`;
