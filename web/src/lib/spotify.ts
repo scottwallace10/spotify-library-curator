@@ -218,6 +218,19 @@ export async function fetchAllLikedSongs(): Promise<SpotifySavedTrackItem[]> {
   return items;
 }
 
+export async function listPlaylists() {
+  const playlists = await readAll<{ uri: string; name: string }>("/me/playlists?limit=50");
+  return playlists.filter(p => p?.uri && p.name).map(({ uri, name }) => ({ uri, name }));
+}
+
+export async function albumTracks(id: string): Promise<string[]> {
+  const items = await readAll<{ uri: string }>(`/albums/${id}/tracks?limit=50`);
+  if (!items.length || items.some(t => !t?.uri?.startsWith("spotify:track:"))) {
+    throw new Error("Incomplete album track list");
+  }
+  return items.map(t => t.uri);
+}
+
 export async function archiveContents(id: string): Promise<Set<string>> {
   type Item = { uri: string };
   const items = await readAll<{ item?: Item; track?: Item }>(`/playlists/${id}/items?limit=50`);

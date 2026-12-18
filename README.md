@@ -13,7 +13,7 @@ Self-hosted, 2026-compliant Spotify library analyzer, live skip tracker, algorit
 ### Library & Live Skip Stats
 ![Library and Skip Stats](docs/screenshot-library.png)
 
-### Algorithm Analyzer (Taste Purity, Playback Source Grading, & Artist Drift)
+### Algorithm Analyzer (Personal Taste Alignment, Playback Source Grading, & Artist Drift)
 ![Algorithm Analyzer](docs/screenshot-algorithm.png)
 
 ### Automated Auto-Like & Auto-Remove Rules + Review Queues
@@ -29,12 +29,20 @@ Self-hosted, 2026-compliant Spotify library analyzer, live skip tracker, algorit
   - **Auto-Remove:** Flags/unlikes tracks exceeding your skip-rate or low-completion threshold (with new-like grace period, **Pin Forever** protection, automatic copy to a private **"Pruned Archive"** Spotify playlist, and 1-click **Restore**).
   - **Auto-Like:** Automatically likes tracks you finish consistently without skipping — excludes blocked songs and removals observed by this instance.
 - **Algorithm Analyzer:**
-  - **Taste Purity Score (0–100)** & **Outlier / Pollution Alerts** flagging tracks skewing your 4-week Top 50.
+  - **Personal Taste Alignment** and an outlier review queue with suggestions, saved choices and 30-day reminders.
   - **Playback Source Grading (`A`–`F`)** comparing skip rate & avg completion on Autoplay/Radio vs. Liked Songs & Playlists.
   - **Artist Drift** (Rising vs. Fading vs. Core Anchors across 4-week, 6-month, and 1-year Top 50s).
 - **Zero-Dependency Python CLI (`spotify_tool.py`):** Syncs your library to `data/library.json` + `data/liked_songs.csv`, detects remaster/single duplicates, imports Spotify Extended Streaming History or Account Data `.zip` exports, and executes dry-run-first batch edits with recovery logs and `undo` for supported edits.
 
 ---
+
+## Family listening and taste review
+
+- In **Rules & Queues → Family Listening**, choose a playlist or paste a Spotify playlist, album or track link. Playlist rules use the recorded playback context. The same song still counts elsewhere. Plays without a known context (including history imports) cannot be attributed to a playlist. Track rules and the exact recordings on an album at the time you mark it apply across sources.
+- Curator keeps raw listening history and labels family plays in Live Activity. It omits those plays from Auto-Like, Auto-Remove, source grades, skip suggestions and discovery. Family tracks and album recordings are protected from stale removal. Undo a rule to include the underlying history again.
+- **Algorithm** compares Spotify’s four-week Top 50 with your liked artists and tracks plus **Part of My Taste** choices. Family-only tracks are set aside. The family percentage and playlist evidence use the last 28 days within the latest 20,000 events. Mixed plays stay eligible. Artist drift hides artists with only family evidence and preserves the ordering of remaining artists. Spotify’s account-wide rankings cannot be fully separated by listener.
+- Review unrecognized tracks and the evidence behind each suggestion. **Like** saves a track to Spotify. **Family Listening** sets a recording aside everywhere, with a separate option for the whole album. **Part of My Taste** counts it as aligned without saving it. **Not My Taste** closes the review and blocks Auto-Like. **Remind Me Later** hides it for 30 days. Rejected and snoozed tracks stay in the alignment denominator. New artists are distinct unresolved artists outside the yearly Top 50.
+- **Saved choices & undo** reverses Curator decisions. Manage likes in Liked Songs. Suggestions never change settings automatically. [Spotify’s own taste profile exclusions](https://support.spotify.com/us/article/exclude-playlists-or-tracks-from-your-taste-profile/) are separate.
 
 ## Quick Start
 

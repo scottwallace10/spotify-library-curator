@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const load = require("./load.cjs");
 const rules = load("lib/rules");
-const { analyzeAlgorithm } = load("lib/algorithm", { "./rules": rules });
+const { analyzeAlgorithm } = load("lib/algorithm", { "./rules": rules, "./taste": load("lib/taste") });
 const settings = {
   min_starts: 4, min_skip_rate: 0.6, max_avg_completion: 0.4, grace_days: 30, stale_days: 180,
   rule_mode: "skip_or_stale", auto_like_min_completes: 3, auto_like_max_skip_rate: 0.25,

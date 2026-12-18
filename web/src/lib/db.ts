@@ -179,6 +179,14 @@ export async function ensureSchema(): Promise<NeonQueryFunction<false, false>> {
         ADD COLUMN IF NOT EXISTS last_edit_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS edit_owner TEXT,
         ADD COLUMN IF NOT EXISTS edit_until TIMESTAMPTZ`;
+      await sql`CREATE TABLE IF NOT EXISTS taste_decisions (
+        uri TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK (decision IN ('family', 'personal', 'not_mine', 'snooze')),
+        album_tracks JSONB NOT NULL DEFAULT '[]'::jsonb,
+        expires_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`;
       await sql`CREATE TABLE IF NOT EXISTS pending_edit (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         payload JSONB NOT NULL,

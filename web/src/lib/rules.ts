@@ -166,7 +166,7 @@ export function enrichTracksWithStats(
   events: PlayEventRow[],
   settings: AppSettings,
   now: Date = new Date(),
-  history?: { covered: boolean; latest: Map<string, string> }
+  history?: { covered: boolean; latest: Map<string, string>; protectedUris?: Set<string> }
 ): EnrichedTrack[] {
   const byUri = new Map<string, PlayEventRow[]>();
   for (const ev of events) {
@@ -226,7 +226,7 @@ export function enrichTracksWithStats(
     const recorded = history?.latest.get(t.uri);
     const latest = recorded && (!lastPlayed || new Date(recorded) > new Date(lastPlayed)) ? recorded : lastPlayed;
 
-    if (!t.pinned && t.active && outsideGrace) {
+    if (!t.pinned && t.active && outsideGrace && !history?.protectedUris?.has(t.uri)) {
       if (
         starts >= settings.min_starts &&
         skipRate !== null &&

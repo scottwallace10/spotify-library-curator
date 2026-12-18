@@ -3,7 +3,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   Archive,
   Ban,
   Brain,
@@ -26,6 +25,7 @@ import {
   TrendingUp,
   Upload,
 } from "lucide-react";
+import { FamilyRules, TasteReview, type SavedChoice, type TasteAction } from "./TasteReview";
 import type { AlgorithmAnalysis } from "@/lib/algorithm";
 import type { AutoLikeCandidate } from "@/lib/rules";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -92,6 +92,7 @@ interface TrackItem {
 }
 
 interface PlayEvent {
+  family: boolean;
   id: number;
   uri: string;
   artist: string;
@@ -136,6 +137,7 @@ interface DashboardPayload {
     pinnedCount: number;
   };
   tracks: TrackItem[];
+  decisions: SavedChoice[];
   recentEvents: PlayEvent[];
   removals: RemovalRow[];
   autoLikeCandidates: AutoLikeCandidate[];
@@ -197,7 +199,7 @@ export function DashboardClient({
     setTimeout(() => setToast(null), 4500);
   }, []);
 
-  const loadDashboard = useCallback(async () => {
+  const loadDashboard = useCallback(async (preserveDraft = false) => {
     setLoading(true);
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
@@ -209,7 +211,7 @@ export function DashboardClient({
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Failed to load dashboard");
       setData(json);
-      setDraftSettings(json.settings);
+      if (!preserveDraft) setDraftSettings(json.settings);
       setAuthed(true);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Load error");
@@ -265,6 +267,29 @@ export function DashboardClient({
     }
   };
 
+  const chooseTaste = async (uri: string, choice: TasteAction) => {
+    setBusy("taste");
+    try {
+      const response = await fetch("/api/taste", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uri, choice }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not save choice.");
+      showToast("ok", choice === "reset" ? "Choice removed." : choice === "not_mine"
+        ? "Excluded from Auto-Like. See Saved choices for Spotify instructions."
+        : "Choice saved. You can undo it in Saved choices.");
+      await loadDashboard(true);
+      return true;
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Could not save choice.");
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleTrackAction = async (
     action: "pin" | "unpin" | "unlike" | "restore" | "like" | "block" | "unblock",
     payload: {
@@ -302,7 +327,7 @@ export function DashboardClient({
         unblock: "Unblocked track.",
       };
       showToast("ok", labels[action]);
-      await loadDashboard();
+      await loadDashboard(true);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Action failed");
     } finally {
@@ -644,8 +669,8 @@ export function DashboardClient({
               {
                 id: "algorithm",
                 label:
-                  data.algorithm.taste_purity_score !== null
-                    ? `Algorithm (${data.algorithm.taste_purity_score}%)`
+                  data.algorithm.alignment !== null
+                    ? `Algorithm (${data.algorithm.alignment}%)`
                     : "Algorithm",
                 icon: Brain,
               },
@@ -886,61 +911,61 @@ export function DashboardClient({
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
                   <div className="text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
-                    Taste Purity
+                    Personal Taste Alignment
                   </div>
                   <div className="mt-1 text-2xl font-bold text-emerald-400 tabular-nums">
-                    {data.algorithm.taste_purity_score !== null
-                      ? `${data.algorithm.taste_purity_score}%`
+                    {data.algorithm.alignment !== null
+                      ? `${data.algorithm.alignment}%`
                       : "—"}
                   </div>
                   <div className="mt-0.5 text-xs text-zinc-500">
                     {data.algorithm.short_term_total > 0
                       ? `${data.algorithm.short_term_aligned_count}/${data.algorithm.short_term_total} 4wk Top 50 aligned`
-                      : "Click Sync to snapshot"}
+                      : data.algorithm.captured_at ? "No personal tracks" : "Sync to snapshot"}
                   </div>
                 </div>
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
                   <div className="text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
-                    Pollution Alerts
+                    Unresolved Outliers
                   </div>
                   <div className="mt-1 text-2xl font-bold text-amber-400 tabular-nums">
-                    {data.algorithm.pollution_tracks.length}
+                    {data.algorithm.review.length}
                   </div>
                   <div className="mt-0.5 text-xs text-zinc-500">
-                    Outliers skewing 4wk model
+                    Tracks awaiting review
                   </div>
                 </div>
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
                   <div className="text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
-                    Discovery Hit Rate
+                    Family Listening
                   </div>
                   <div className="mt-1 text-2xl font-bold text-zinc-100 tabular-nums">
-                    {data.algorithm.discovery.discovery_hit_rate !== null
-                      ? `${Math.round(data.algorithm.discovery.discovery_hit_rate * 100)}%`
-                      : "—"}
+                    {data.algorithm.total_plays ? Math.round(100 * data.algorithm.family_plays / data.algorithm.total_plays) + "%" : "—"}
                   </div>
                   <div className="mt-0.5 text-xs text-zinc-500">
-                    {data.algorithm.discovery.discovery_rate !== null
-                      ? `${Math.round(data.algorithm.discovery.discovery_rate * 100)}% of plays are non-liked`
-                      : "Needs live watch plays"}
+                    {data.algorithm.family_plays}/{data.algorithm.total_plays} plays in 4 weeks
                   </div>
                 </div>
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
                   <div className="text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
-                    Top-5 Concentration
+                    New Artists to Review
                   </div>
-                  <div className="mt-1 text-2xl font-bold text-zinc-100 tabular-nums">
-                    {data.algorithm.discovery.echo_chamber_top5_pct}%
-                  </div>
-                  <div className="mt-0.5 text-xs text-zinc-500">
-                    {data.algorithm.snapshot_count} algo snapshot(s) saved
-                  </div>
+                  <div className="mt-1 text-2xl font-bold text-zinc-100 tabular-nums">{data.algorithm.new_artists}</div>
+                  <div className="mt-0.5 text-xs text-zinc-500">Outside your yearly Top 50</div>
                 </div>
               </div>
 
-              {/* Row 2: Source Grading + Taste Profile Pollution */}
               <div className="grid gap-6 lg:grid-cols-12">
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 lg:col-span-6">
+                <TasteReview analysis={data.algorithm} decisions={data.decisions} busy={busy !== null} choose={chooseTaste}
+                  like={t => void handleTrackAction("like", {
+                    uri: t.uri, artist: t.primary_artist, track: t.name, album: t.album, album_image: t.album_image || null,
+                  })} />
+                <div className="min-w-0 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 lg:col-span-5">
+                  <div className="mb-4 space-y-1 border-b border-zinc-800 pb-4 text-xs text-zinc-400">
+                    <p>Discovery hit rate · {data.algorithm.discovery.discovery_hit_rate === null ? "—" : Math.round(data.algorithm.discovery.discovery_hit_rate * 100) + "%"}
+                      {data.algorithm.discovery.discovery_rate !== null && " · " + Math.round(data.algorithm.discovery.discovery_rate * 100) + "% of personal plays outside Liked Songs"}</p>
+                    <p>Top 5 artists · {data.algorithm.discovery.echo_chamber_top5_pct}% of personal likes · {data.algorithm.snapshot_count} snapshots</p>
+                  </div>
                   <h2 className="text-sm font-semibold">Algorithm Grading by Playback Source</h2>
                   <p className="mb-4 text-xs text-zinc-400">
                     How well Spotify Autoplay / Playlists perform compared to your own Liked Songs
@@ -1005,55 +1030,6 @@ export function DashboardClient({
                   )}
                 </div>
 
-                {/* Pollution / Outlier Tracks */}
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 lg:col-span-6">
-                  <div className="mb-3 flex items-center gap-2">
-                    <AlertTriangle className="h-4 w-4 text-amber-400" />
-                    <h2 className="text-sm font-semibold">
-                      Taste Profile Outliers ({data.algorithm.pollution_tracks.length})
-                    </h2>
-                  </div>
-                  <p className="mb-4 text-xs text-zinc-400">
-                    Tracks in your 4-week Top 50 whose artist isn&apos;t in your Liked Songs. Like ones you love, or enable{" "}
-                    <span className="text-zinc-200">&ldquo;Exclude from your Taste Profile&rdquo;</span> on playlists containing the rest.
-                  </p>
-                  {data.algorithm.pollution_tracks.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-500">
-                      {data.algorithm.short_term_total === 0
-                        ? "Click Sync Liked Songs to capture your Top 50 snapshot."
-                        : "100% aligned — no outlier tracks polluting your 4-week Taste Profile."}
-                    </div>
-                  ) : (
-                    <div className="max-h-80 divide-y divide-zinc-800/70 overflow-y-auto pr-1">
-                      {data.algorithm.pollution_tracks.map((t) => (
-                        <div key={t.uri} className="flex items-center justify-between gap-2 py-2 text-xs">
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-zinc-100">
-                              <span className="mr-1.5 font-mono text-[11px] text-zinc-500">#{t.rank}</span>
-                              {t.primary_artist} — {t.name}
-                            </div>
-                            <div className="truncate text-[11px] text-zinc-500">{t.album}</div>
-                          </div>
-                          <button
-                            onClick={() =>
-                              void handleTrackAction("like", {
-                                uri: t.uri,
-                                artist: t.primary_artist,
-                                track: t.name,
-                                album: t.album,
-                                album_image: t.album_image || null,
-                              })
-                            }
-                            disabled={busy !== null}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 hover:border-emerald-500/40 hover:text-emerald-300"
-                          >
-                            <Heart className="h-3 w-3" /> Like
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
               </div>
 
               {/* Row 3: Algorithm Drift (Rising vs Fading vs Core) */}
@@ -1130,6 +1106,7 @@ export function DashboardClient({
           {/* TAB 3: Auto-Removal & Auto-Like Rules + Queues */}
           {tab === "rules" && draftSettings && (
             <section className="space-y-6">
+              <FamilyRules decisions={data.decisions} busy={busy !== null} choose={chooseTaste} />
               {/* Row 1: Auto-Like Rules & Queue */}
               <div className="grid gap-6 lg:grid-cols-12">
                 <div className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 lg:col-span-5">
@@ -1634,7 +1611,7 @@ export function DashboardClient({
                             </span>
                           </div>
                           <div className="mt-0.5 text-[11px] text-zinc-500">
-                            {fmtDateTime(ev.played_at)} · {ev.context_type || ev.source}
+                            {fmtDateTime(ev.played_at)} · {ev.context_type || ev.source}{ev.family && <span className="ml-2 text-amber-300">Family</span>}
                           </div>
                         </div>
                         <div className="flex items-center gap-3 tabular-nums text-zinc-300">

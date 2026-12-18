@@ -20,7 +20,7 @@ export async function GET() {
     const sql = await ensureSchema();
     const settings = await getSettings();
 
-    const [{ tracks, events, enriched, candidates: autoLikeCandidates }, removalRows, snapRows, snapCountRows, autoLikeRows, blockedTracks] =
+    const [{ tracks, events, enriched, decisions, profile, candidates: autoLikeCandidates }, removalRows, snapRows, snapCountRows, autoLikeRows, blockedTracks] =
       await Promise.all([
         evaluateLibrary(settings),
         sql`SELECT * FROM removal_log ORDER BY removed_at DESC, id DESC`,
@@ -36,7 +36,7 @@ export async function GET() {
     const snapCount = Number((snapCountRows[0] as { cnt?: number } | undefined)?.cnt || 0);
 
     const qualifiedAutoLikes = autoLikeCandidates.filter((c) => c.qualified);
-    const algorithm = analyzeAlgorithm(latestSnap, snapCount, tracks, events);
+    const algorithm = analyzeAlgorithm(latestSnap, snapCount, tracks, events, profile);
     const totalEvents = events.length;
     const totalSkips = events.filter((e) => e.skipped).length;
     const flaggedCount = enriched.filter((t) => t.flagged).length;
@@ -77,7 +77,8 @@ export async function GET() {
         pinnedCount: enriched.filter((t) => t.pinned).length,
       },
       tracks: enriched,
-      recentEvents: events.slice(0, 60),
+      recentEvents: events.slice(0, 60).map(ev => ({ ...ev, family: profile.isFamily(ev) })),
+      decisions: decisions.map(({ uri, label, decision, expires_at }) => ({ uri, label, decision, expires_at })),
       removals,
       autoLikeCandidates,
       autoLikeLog,

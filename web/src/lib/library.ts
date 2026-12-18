@@ -1,5 +1,6 @@
 import { ensureSchema, type AppSettings, type LikedTrackRow, type PlayEventRow } from "./db";
 import { fetchAllLikedSongs } from "./spotify";
+import { tasteProfile, type TasteDecision } from "./taste";
 import { enrichTracksWithStats, findAutoLikeCandidates } from "./rules";
 
 /** Publish the complete membership and sync time together, including a confirmed empty library. */
@@ -49,16 +50,27 @@ export async function syncLibrary() {
 /** Both previews and execution use all exclusions, independent of audit log pagination. */
 export async function evaluateLibrary(settings: AppSettings) {
   const sql = await ensureSchema();
+  const decisions = await sql`
+    SELECT * FROM taste_decisions WHERE expires_at IS NULL OR expires_at > NOW()
+    ORDER BY updated_at DESC
+  ` as TasteDecision[];
+  const profile = tasteProfile(decisions);
+  const familyTracks = JSON.stringify([...profile.familyTracks]);
+  const familyContexts = JSON.stringify([...profile.familyContexts]);
   const stale = settings.rule_mode === "skip_or_stale";
   const [tracks, events, exclusions, latest, coverage] = await Promise.all([
     sql`SELECT * FROM liked_tracks WHERE active ORDER BY added_at DESC NULLS LAST`,
     sql`SELECT * FROM play_events ORDER BY played_at DESC, id DESC LIMIT 20000`,
     sql`SELECT uri FROM blocked_tracks UNION SELECT uri FROM removal_log WHERE restored_at IS NULL
         UNION SELECT uri FROM liked_tracks WHERE NOT active`,
-    stale ? sql`SELECT uri, MAX(played_at) AS latest FROM play_events WHERE uri <> '' GROUP BY uri` : [],
+    stale ? sql`SELECT uri, MAX(played_at) AS latest FROM play_events WHERE uri <> ''
+      AND NOT (${familyTracks}::jsonb ? uri OR ${familyContexts}::jsonb ? context_uri)
+      GROUP BY uri` : [],
     stale ? sql`
       SELECT COUNT(DISTINCT (played_at AT TIME ZONE 'UTC')::date)::int AS days
-      FROM play_events WHERE uri <> '' AND played_at >=
+      FROM play_events WHERE uri <> ''
+      AND NOT (${familyTracks}::jsonb ? uri OR ${familyContexts}::jsonb ? context_uri)
+      AND played_at >=
         ((NOW() AT TIME ZONE 'UTC')::date - ${settings.stale_days}::int) AT TIME ZONE 'UTC'
       AND played_at < (NOW() AT TIME ZONE 'UTC')::date AT TIME ZONE 'UTC'
     ` : [],
@@ -69,11 +81,16 @@ export async function evaluateLibrary(settings: AppSettings) {
   for (const ev of history) {
     if (!ev.duration_ms && !ev.completion) ev.completion = null;
   }
-  const enriched = enrichTracksWithStats(active, history, settings, new Date(), {
+  const personal = history.filter(ev => !profile.isFamily(ev));
+  const enriched = enrichTracksWithStats(active, personal, settings, new Date(), {
+    protectedUris: profile.familyTracks,
     covered: coverage[0]?.days === settings.stale_days,
     latest: new Map(latest.map(row => [row.uri, row.latest])),
   });
-  const candidates = findAutoLikeCandidates(active, history, settings,
-    new Set(exclusions.map(row => row.uri)));
-  return { tracks: active, events: history, enriched, candidates };
+  const excluded = new Set<string>(exclusions.map(row => row.uri));
+  for (const [uri, choice] of profile.choices) {
+    if (choice === "not_mine") excluded.add(uri);
+  }
+  const candidates = findAutoLikeCandidates(active, personal, settings, excluded);
+  return { tracks: active, events: history, enriched, candidates, decisions, profile };
 }
